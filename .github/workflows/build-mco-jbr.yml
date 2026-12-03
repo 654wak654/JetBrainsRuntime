@@ -1,0 +1,99 @@
+name: Build Custom JBR 25 (Windows x64)
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Exact JetBrainsRuntime release tag"
+        required: true
+        default: "jbr-release-25.0.5.1b635.102"
+
+jobs:
+  build-win-x64:
+    runs-on: windows-latest
+    timeout-minutes: 90
+
+    steps:
+      - name: Disable Git CRLF conversion
+        shell: pwsh
+        run: git config --global core.autocrlf false
+
+      - name: Checkout JetBrainsRuntime release tag
+        uses: actions/checkout@v4
+        with:
+          repository: JetBrains/JetBrainsRuntime
+          ref: ${{ inputs.ref }}
+          fetch-depth: 1
+
+      - name: Setup Boot JDK 25
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "25"
+
+      - name: Install Cygwin and build tools
+        uses: cygwin/cygwin-install-action@v5
+        with:
+          platform: x86_64
+          install-dir: C:\cygwin64
+          packages: >-
+            autoconf
+            binutils
+            cpio
+            diffutils
+            file
+            gawk
+            make
+            m4
+            perl
+            unzip
+            zip
+
+      - name: Configure and build stripped JDK
+        shell: C:\cygwin64\bin\bash.exe --login -o igncr {0}
+        env:
+          CHERE_INVOKING: "1"
+          JBR_REF: ${{ inputs.ref }}
+        run: |
+          set -euo pipefail
+          BOOT_JDK="$(cygpath -u "$JAVA_HOME")"
+          echo "Boot JDK: $BOOT_JDK"
+
+          # Extract trailing build tag (e.g. b635.102 from jbr-release-25.0.5.1b635.102)
+          VER_OPT="$(echo "$JBR_REF" | sed -n 's/.*\(b[0-9].*\)/\1/p')"
+          VER_OPT="${VER_OPT:-mco}"
+          echo "Version opt: $VER_OPT"
+
+          bash ./configure \
+            --with-boot-jdk="$BOOT_JDK" \
+            --with-version-pre="" \
+            --with-version-opt="$VER_OPT" \
+            --with-jvm-variants=server \
+            --with-jvm-features=-compiler2,-g1gc,-parallelgc,-zgc,-shenandoahgc,-epsilongc,-jfr,-jvmci,-vm-structs,opt-size \
+            --with-debug-level=release \
+            --with-native-debug-symbols=none \
+            --disable-warnings-as-errors \
+            --disable-manpages
+
+          make images
+
+      - name: Smoke test and report sizes
+        shell: pwsh
+        run: |
+          $jdk = "build\windows-x86_64-server-release\images\jdk"
+          & "$jdk\bin\java.exe" -version
+          & "$jdk\bin\java.exe" -XX:+UseCompactObjectHeaders -XX:+UseSerialGC -XX:TieredStopAtLevel=1 -version
+          Get-Content "$jdk\release"
+          Get-Item "$jdk\bin\server\jvm.dll" | Select-Object Name, @{N='SizeMB';E={[math]::Round($_.Length/1MB, 2)}}
+
+      - name: Package custom JDK
+        shell: pwsh
+        run: |
+          7z a -t7z -mx5 "jbr-mco-${{ inputs.ref }}-win-x64.7z" .\build\windows-x86_64-server-release\images\jdk\*
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: jbr-mco-${{ inputs.ref }}-win-x64
+          path: "jbr-mco-${{ inputs.ref }}-win-x64.7z"
+          retention-days: 30
