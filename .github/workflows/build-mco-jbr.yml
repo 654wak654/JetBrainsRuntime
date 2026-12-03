@@ -91,9 +91,14 @@ jobs:
         run: |
           7z a -t7z -mx5 "jbr-mco-${{ inputs.ref }}-win-x64.7z" .\build\windows-x86_64-server-release\images\jdk\*
 
+      - name: Clean unused demo dir
+        shell: pwsh
+        run: Remove-Item "build\windows-x86_64-server-release\images\jdk\demo" -Recurse -Force -ErrorAction SilentlyContinue
+
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: jbr-mco-${{ inputs.ref }}-win-x64
-          path: "jbr-mco-${{ inputs.ref }}-win-x64.7z"
-          retention-days: 30
+         name: jbr-mco-${{ inputs.ref }}-win-x64
+         path: build/windows-x86_64-server-release/images/jdk
+         compression-level: 9
+         retention-days: 30
