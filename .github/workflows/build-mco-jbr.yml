@@ -73,8 +73,7 @@ jobs:
             --with-jvm-features=-compiler2,-g1gc,-parallelgc,-zgc,-shenandoahgc,-epsilongc,-jfr,-jvmci,-vm-structs,opt-size \
             --with-debug-level=release \
             --with-native-debug-symbols=none \
-            --disable-warnings-as-errors \
-            --disable-manpages
+            --disable-warnings-as-errors
 
           make images
 
