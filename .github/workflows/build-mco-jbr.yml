@@ -70,7 +70,11 @@ jobs:
             --with-version-pre="" \
             --with-version-opt="$VER_OPT" \
             --with-jvm-variants=server \
-            --with-jvm-features=-compiler2,-g1gc,-parallelgc,-zgc,-shenandoahgc,-epsilongc,-jfr,-jvmci,-vm-structs,opt-size \
+            --with-jvm-features=-compiler2,-g1gc,-parallelgc,-zgc,-shenandoahgc,-epsilongc,-jfr,-jvmci,-vm-structs,-cds,-jvmti,-services,-management,-jni-check,link-time-opt,opt-size \
+            --with-exclude-translations=de,es,fr,it,ja,ko,pt_BR,sv,zh_CN,zh_TW,zh_HK \
+            --disable-jaws-client \
+            --with-extra-cflags="-Gy -Gw" \
+            --with-extra-cxxflags="-Gy -Gw" \
             --with-debug-level=release \
             --with-native-debug-symbols=none \
             --disable-warnings-as-errors
@@ -86,19 +90,16 @@ jobs:
           Get-Content "$jdk\release"
           Get-Item "$jdk\bin\server\jvm.dll" | Select-Object Name, @{N='SizeMB';E={[math]::Round($_.Length/1MB, 2)}}
 
-      - name: Package custom JDK
+      - name: Clean unused files from JDK image
         shell: pwsh
         run: |
-          7z a -t7z -mx5 "jbr-mco-${{ inputs.ref }}-win-x64.7z" .\build\windows-x86_64-server-release\images\jdk\*
-
-      - name: Clean unused demo dir
-        shell: pwsh
-        run: Remove-Item "build\windows-x86_64-server-release\images\jdk\demo" -Recurse -Force -ErrorAction SilentlyContinue
+          Remove-Item "build\windows-x86_64-server-release\images\jdk\demo" -Recurse -Force -ErrorAction SilentlyContinue
+          Get-ChildItem "build\windows-x86_64-server-release\images\jdk\bin" -Recurse -Include *.iobj,*.ipdb | Remove-Item -Force -ErrorAction SilentlyContinue
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-         name: jbr-mco-${{ inputs.ref }}-win-x64
-         path: build/windows-x86_64-server-release/images/jdk
-         compression-level: 9
-         retention-days: 30
+          name: jbr-mco-${{ inputs.ref }}-win-x64
+          path: build/windows-x86_64-server-release/images/jdk
+          compression-level: 9
+          retention-days: 30
