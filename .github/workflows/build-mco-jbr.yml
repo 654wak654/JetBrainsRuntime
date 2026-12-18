@@ -14,9 +14,12 @@ jobs:
     timeout-minutes: 90
 
     steps:
-      - name: Disable Git CRLF conversion
+      - name: Prepare runner environment
         shell: pwsh
-        run: git config --global core.autocrlf false
+        run: |
+          git config --global core.autocrlf false
+          git config --global http.version HTTP/1.1
+          Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, "C:\cygwin64" -ErrorAction SilentlyContinue
 
       - name: Checkout JetBrainsRuntime release tag
         uses: actions/checkout@v4
@@ -64,6 +67,10 @@ jobs:
           VER_OPT="$(echo "$JBR_REF" | sed -n 's/.*\(b[0-9].*\)/\1/p')"
           VER_OPT="${VER_OPT:-mco}"
           echo "Version opt: $VER_OPT"
+
+          # Backport JDK-8389384: missing NOT_JVMTI_RETURN_(false) breaks -jvmti linking on MSVC
+          sed -i 's/static bool has_frame_pop_for_top_frame(JavaThread \*current);/static bool has_frame_pop_for_top_frame(JavaThread *current) NOT_JVMTI_RETURN_(false);/' \
+            src/hotspot/share/prims/jvmtiExport.hpp
 
           bash ./configure \
             --with-boot-jdk="$BOOT_JDK" \
