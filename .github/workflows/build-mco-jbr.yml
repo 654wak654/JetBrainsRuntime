@@ -6,7 +6,7 @@ on:
       ref:
         description: "Exact JetBrainsRuntime release tag"
         required: true
-        default: "jbr-release-25.0.5.1b635.102"
+        default: "jbr-release-25.0.5.1b635.117"
 
 jobs:
   build-win-x64:
@@ -50,10 +50,838 @@ jobs:
             make
             m4
             perl
+            python3
             unzip
             zip
 
-      - name: Configure and build stripped JDK
+      - name: Apply MCo runtime stripping patches (Parts B & C)
+        shell: C:\cygwin64\bin\bash.exe --login -o igncr {0}
+        env:
+          CHERE_INVOKING: "1"
+        run: |
+          set -euo pipefail
+          python3 -B - << 'PY'
+          import os
+          import re
+          import shutil
+
+          ROOT = os.getcwd()
+
+
+          def p(*parts):
+              return os.path.join(ROOT, *parts)
+
+
+          def rm_tree(*parts):
+              target = p(*parts)
+              if os.path.isdir(target):
+                  shutil.rmtree(target)
+              elif os.path.exists(target):
+                  os.remove(target)
+
+
+          def edit(rel_path, fn):
+              full = p(rel_path)
+              with open(full, "r", encoding="utf-8") as f:
+                  old = f.read()
+              new = fn(old)
+              if new == old:
+                  raise RuntimeError(f"Patch had no effect on {rel_path}")
+              with open(full, "w", encoding="utf-8", newline="\n") as f:
+                  f.write(new)
+
+
+          def must_replace(text, old, new, label=""):
+              if old not in text:
+                  raise RuntimeError(f"Pattern not found ({label}): {old[:120]!r}")
+              return text.replace(old, new, 1)
+
+
+          def must_sub(text, pattern, repl, label="", flags=0):
+              new, n = re.subn(pattern, repl, text, count=1, flags=flags)
+              if n == 0:
+                  raise RuntimeError(f"Regex not found ({label}): {pattern!r}")
+              return new
+
+
+          def _find_method_bounds(text, sig_regex, label=""):
+              m = re.search(sig_regex, text, flags=re.MULTILINE)
+              if not m:
+                  raise RuntimeError(f"Method not found ({label}): {sig_regex}")
+              brace_start = text.find("{", m.end() - 1)
+              if brace_start < 0:
+                  raise RuntimeError(f"No opening brace for method ({label})")
+              depth = 0
+              i = brace_start
+              in_str = None
+              while i < len(text):
+                  c = text[i]
+                  if in_str:
+                      if c == "\\" and i + 1 < len(text):
+                          i += 2
+                          continue
+                      if c == in_str:
+                          in_str = None
+                  else:
+                      if c in ('"', "'"):
+                          in_str = c
+                      elif c == "/" and i + 1 < len(text) and text[i + 1] == "/":
+                          nl = text.find("\n", i)
+                          i = len(text) if nl < 0 else nl
+                      elif c == "/" and i + 1 < len(text) and text[i + 1] == "*":
+                          end = text.find("*/", i + 2)
+                          i = len(text) if end < 0 else end + 1
+                      elif c == "{":
+                          depth += 1
+                      elif c == "}":
+                          depth -= 1
+                          if depth == 0:
+                              return m.start(), brace_start, i
+                  i += 1
+              raise RuntimeError(f"Unbalanced braces for method ({label})")
+
+
+          def remove_java_method(text, sig_regex, label=""):
+              start, _, end = _find_method_bounds(text, sig_regex, label)
+              return text[:start] + text[end + 1 :]
+
+
+          def replace_java_method_body(text, sig_regex, new_body, label=""):
+              _, brace_start, end = _find_method_bounds(text, sig_regex, label)
+              return text[: brace_start + 1] + new_body + text[end:]
+
+
+          # 1. Remove dead Java packages from src/java.desktop
+          for rel in [
+              "src/java.desktop/share/classes/javax/imageio",
+              "src/java.desktop/share/classes/com/sun/imageio",
+              "src/java.desktop/share/classes/javax/sound",
+              "src/java.desktop/share/classes/com/sun/media/sound",
+              "src/java.desktop/share/classes/sun/awt/www/content/audio",
+              "src/java.desktop/share/classes/javax/print",
+              "src/java.desktop/share/classes/sun/print",
+              "src/java.desktop/windows/classes/sun/print",
+              "src/java.desktop/unix/classes/sun/print",
+              "src/java.desktop/windows/classes/sun/awt/windows/WPrinterJob.java",
+              "src/java.desktop/windows/classes/sun/awt/windows/WPathGraphics.java",
+              "src/java.desktop/share/classes/javax/swing/plaf/metal",
+              "src/java.desktop/share/classes/com/sun/swing/internal/plaf/metal",
+              "src/java.desktop/share/classes/javax/swing/plaf/nimbus",
+              "src/java.desktop/share/classes/javax/swing/plaf/synth",
+              "src/java.desktop/share/classes/com/sun/swing/internal/plaf/synth",
+              "src/java.desktop/share/classes/sun/swing/plaf/synth",
+              "src/java.desktop/share/classes/com/sun/java/swing/plaf/motif",
+              "src/java.desktop/share/classes/javax/swing/plaf/multi",
+              "src/java.desktop/share/classes/com/sun/java/swing/plaf/gtk",
+              "src/java.desktop/share/classes/java/beans/XMLDecoder.java",
+              "src/java.desktop/share/classes/com/sun/beans/decoder",
+              "src/java.desktop/windows/classes/sun/java2d/d3d",
+              "src/java.desktop/share/classes/sun/java2d/opengl",
+              "src/java.desktop/windows/classes/sun/java2d/opengl",
+              "src/java.desktop/unix/classes/sun/java2d/opengl",
+              "src/java.desktop/share/classes/sun/java2d/vulkan",
+              "src/java.desktop/windows/classes/sun/java2d/vulkan",
+              "src/java.desktop/unix/classes/sun/java2d/vulkan",
+              "src/java.desktop/share/classes/com/jetbrains/desktop/Vulkan.java",
+          ]:
+              rm_tree(rel)
+
+          for dp, dns, _ in os.walk(p("src/java.desktop")):
+              for d in list(dns):
+                  if d == "doc-files":
+                      shutil.rmtree(os.path.join(dp, d))
+                      dns.remove(d)
+          rm_tree("src/java.desktop/share/classes/sun/java2d/cmm/profiles/PYCC.pf")
+
+          # 2. Patch src/java.desktop/share/classes/module-info.java
+          def patch_module_info(t):
+              t = must_replace(t, "    requires java.prefs;\n", "", "requires java.prefs")
+              t = must_replace(t, "    requires transitive java.xml;\n", "", "requires java.xml")
+              for pkg in [
+                  "javax.imageio", "javax.imageio.event", "javax.imageio.metadata",
+                  "javax.imageio.plugins.bmp", "javax.imageio.plugins.jpeg",
+                  "javax.imageio.plugins.tiff", "javax.imageio.spi", "javax.imageio.stream",
+                  "javax.print", "javax.print.attribute", "javax.print.attribute.standard",
+                  "javax.print.event",
+                  "javax.sound", "javax.sound.midi", "javax.sound.midi.spi",
+                  "javax.sound.sampled", "javax.sound.sampled.spi",
+                  "javax.swing.plaf.metal", "javax.swing.plaf.multi",
+                  "javax.swing.plaf.nimbus", "javax.swing.plaf.synth",
+              ]:
+                  t = must_replace(t, f"    exports {pkg};\n", "", f"export {pkg}")
+              t = re.sub(r"    uses javax\.(?:imageio|print|sound)\.[^;]+;\n", "", t)
+              t = re.sub(r"\n    provides javax\.(?:print|sound)\.[^;]+;\n", "\n", t)
+              t = re.sub(
+                  r"\n    // qualified exports may be inserted at build time.*?    opens javax\.swing\.plaf\.basic to\n        jdk\.jconsole;\n",
+                  "\n",
+                  t,
+                  flags=re.DOTALL,
+              )
+              return t
+
+
+          edit("src/java.desktop/share/classes/module-info.java", patch_module_info)
+
+          # 3. Decouple remaining Java cross-references in src/java.desktop
+          edit(
+              "src/java.desktop/share/classes/java/beans/XMLEncoder.java",
+              lambda t: must_replace(t, "XMLDecoder.class.getName()", '"java.beans.XMLDecoder"', "XMLEncoder"),
+          )
+
+          def patch_input_context(t):
+              t = re.sub(r"import java\.util\.prefs\.[^;]+;\n", "", t)
+              t = replace_java_method_body(
+                  t, r"private void initializeInputMethodSelectionKey\(\)\s*\{", "\n    ", "InputContext.init"
+              )
+              t = remove_java_method(
+                  t, r"private AWTKeyStroke getInputMethodSelectionKeyStroke\(Preferences root\)\s*\{", "InputContext.get"
+              )
+              return t
+
+
+          edit("src/java.desktop/share/classes/sun/awt/im/InputContext.java", patch_input_context)
+          edit(
+              "src/java.desktop/share/classes/sun/awt/im/InputMethodManager.java",
+              lambda t: re.sub(r"import java\.util\.prefs\.[^;]+;\n", "", t),
+          )
+
+          def patch_exec_imm(t):
+              t = re.sub(r"import java\.util\.prefs\.[^;]+;\n", "", t)
+              t = must_replace(t, "    private Preferences userRoot;\n", "", "ExecIMM userRoot")
+              t = must_sub(
+                  t,
+                  r"            if \(userRoot == null\) \{\n                userRoot = getUserRoot\(\);\n            \}\n",
+                  "",
+                  "ExecIMM init userRoot",
+              )
+              t = replace_java_method_body(
+                  t, r"private String findPreferredInputMethodNode\(Locale locale\)\s*\{", "\n        return null;\n    ", "ExecIMM find"
+              )
+              t = replace_java_method_body(
+                  t, r"private String readPreferredInputMethod\(String nodePath\)\s*\{", "\n        return null;\n    ", "ExecIMM read"
+              )
+              t = replace_java_method_body(
+                  t, r"private void writePreferredInputMethod\(String path, String descriptorName\)\s*\{", "\n    ", "ExecIMM write"
+              )
+              t = remove_java_method(t, r"private Preferences getUserRoot\(\)\s*\{", "ExecIMM getUserRoot")
+              return t
+
+
+          edit("src/java.desktop/share/classes/sun/awt/im/ExecutableInputMethodManager.java", patch_exec_imm)
+
+          def patch_datatransferer(t):
+              t = re.sub(r"import javax\.imageio\.[^;]+;\n", "", t)
+              t = replace_java_method_body(
+                  t,
+                  r"protected Image standardImageBytesToImage\([^)]*\)\s*throws IOException\s*\{",
+                  '\n        throw new IOException("ImageIO disabled");\n    ',
+                  "DataTransferer.standardImageBytesToImage",
+              )
+              t = replace_java_method_body(
+                  t,
+                  r"protected byte\[\] imageToStandardBytes\([^)]*\)\s*throws IOException\s*\{",
+                  '\n        throw new IOException("ImageIO disabled");\n    ',
+                  "DataTransferer.imageToStandardBytes",
+              )
+              t = remove_java_method(
+                  t, r"byte\[\] imageToStandardBytesImpl\([^)]*\)\s*throws IOException\s*\{", "DataTransferer.impl"
+              )
+              return t
+
+
+          edit("src/java.desktop/share/classes/sun/awt/datatransfer/DataTransferer.java", patch_datatransferer)
+          edit(
+              "src/java.desktop/share/classes/java/applet/Applet.java",
+              lambda t: must_replace(
+                  must_replace(t, "import com.sun.media.sound.JavaSoundAudioClip;\n", "", "Applet import"),
+                  "return JavaSoundAudioClip.create(url);",
+                  "return null;",
+                  "Applet newAudioClip",
+              ),
+          )
+          edit(
+              "src/java.desktop/share/classes/sun/awt/www/content/MultimediaContentHandlers.java",
+              lambda t: re.sub(
+                  r'            case "audio/[^"]+":\s+return new [^;]+;\n',
+                  "",
+                  re.sub(r"import sun\.awt\.www\.content\.audio\.[^;]+;\n", "", t),
+              ),
+          )
+
+          def patch_basic_laf(t):
+              t = re.sub(r"import javax\.sound\.sampled\.[^;]+;\n", "", t)
+              t = must_replace(t, "    private Clip clipPlaying;\n", "", "clipPlaying")
+              t = must_replace(
+                  t,
+                  "    private class AudioAction extends AbstractAction implements LineListener {",
+                  "    private class AudioAction extends AbstractAction {",
+                  "AudioAction decl",
+              )
+              t = replace_java_method_body(t, r"public void actionPerformed\(ActionEvent e\)\s*\{", "\n        ", "AudioAction.actionPerformed")
+              t = remove_java_method(t, r"public void update\(LineEvent event\)\s*\{", "AudioAction.update")
+              t = remove_java_method(t, r"private void cancelCurrentSound\(Clip clip\)\s*\{", "cancelCurrentSound")
+              return t
+
+
+          edit("src/java.desktop/share/classes/javax/swing/plaf/basic/BasicLookAndFeel.java", patch_basic_laf)
+          edit(
+              "src/java.desktop/share/classes/sun/swing/SwingUtilities2.java",
+              lambda t: must_replace(
+                  must_replace(t, "import sun.print.ProxyPrintGraphics;\n", "", "SwingUtilities2 import"),
+                  "        } else if (g instanceof ProxyPrintGraphics) {\n"
+                  "            return (Graphics2D)(((ProxyPrintGraphics)g).getGraphics());\n",
+                  "",
+                  "SwingUtilities2 ProxyPrintGraphics",
+              ),
+          )
+
+          def patch_printer_job(t):
+              t = re.sub(r"import javax\.print\.[^;]+;\n", "", t)
+              t = must_replace(
+                  t,
+                  "return sun.print.PlatformPrinterJobProxy.getPrinterJob();",
+                  'throw new UnsupportedOperationException("Printing disabled");',
+                  "PrinterJob.getPrinterJob",
+              )
+              for sig in [
+                  r"public static PrintService\[\]\s+lookupPrintServices\(\)\s*\{",
+                  r"public static StreamPrintServiceFactory\[\]\s+lookupStreamPrintServices\([^)]*\)\s*\{",
+                  r"public PrintService\s+getPrintService\(\)\s*\{",
+                  r"public void\s+setPrintService\(PrintService service\)\s*throws PrinterException\s*\{",
+                  r"public boolean\s+printDialog\(PrintRequestAttributeSet attributes\)\s*throws HeadlessException\s*\{",
+                  r"public PageFormat\s+pageDialog\(PrintRequestAttributeSet attributes\)\s*throws HeadlessException\s*\{",
+                  r"public PageFormat\s+getPageFormat\(PrintRequestAttributeSet attributes\)\s*\{",
+                  r"public void\s+print\(PrintRequestAttributeSet attributes\)\s*throws PrinterException\s*\{",
+              ]:
+                  t = remove_java_method(t, sig, sig)
+              return t
+
+
+          edit("src/java.desktop/share/classes/java/awt/print/PrinterJob.java", patch_printer_job)
+
+          def patch_jtable(t):
+              t = re.sub(r"import javax\.print\.[^;]+;\n", "", t)
+              t = replace_java_method_body(
+                  t,
+                  r"public boolean print\(PrintMode printMode,\s*MessageFormat headerFormat,\s*MessageFormat footerFormat\)\s*throws PrinterException\s*\{",
+                  '\n        throw new UnsupportedOperationException("Printing disabled");\n    ',
+                  "JTable.print(3)",
+              )
+              t = remove_java_method(
+                  t,
+                  r"public boolean print\(PrintMode printMode,\s*MessageFormat headerFormat,\s*MessageFormat footerFormat,\s*boolean showPrintDialog,\s*PrintRequestAttributeSet attr,\s*boolean interactive\)\s*throws PrinterException,\s*HeadlessException\s*\{",
+                  "JTable.print(6)",
+              )
+              t = remove_java_method(
+                  t,
+                  r"public boolean print\(PrintMode printMode,\s*MessageFormat headerFormat,\s*MessageFormat footerFormat,\s*boolean showPrintDialog,\s*PrintRequestAttributeSet attr,\s*boolean interactive,\s*PrintService service\)\s*throws PrinterException,\s*HeadlessException\s*\{",
+                  "JTable.print(7)",
+              )
+              return t
+
+
+          edit("src/java.desktop/share/classes/javax/swing/JTable.java", patch_jtable)
+
+          def patch_jtextcomponent(t):
+              t = re.sub(r"import javax\.print\.[^;]+;\n", "", t)
+              t = replace_java_method_body(
+                  t,
+                  r"public boolean print\(\)\s*throws PrinterException\s*\{",
+                  '\n        throw new UnsupportedOperationException("Printing disabled");\n    ',
+                  "JTextComponent.print(0)",
+              )
+              t = replace_java_method_body(
+                  t,
+                  r"public boolean print\(final MessageFormat headerFormat,\s*final MessageFormat footerFormat\)\s*throws PrinterException\s*\{",
+                  '\n        throw new UnsupportedOperationException("Printing disabled");\n    ',
+                  "JTextComponent.print(2)",
+              )
+              t = remove_java_method(
+                  t,
+                  r"public boolean print\(final MessageFormat headerFormat,\s*final MessageFormat footerFormat,\s*final boolean showPrintDialog,\s*final PrintService service,\s*final PrintRequestAttributeSet attributes,\s*final boolean interactive\)\s*throws PrinterException\s*\{",
+                  "JTextComponent.print(6)",
+              )
+              return t
+
+
+          edit("src/java.desktop/share/classes/javax/swing/text/JTextComponent.java", patch_jtextcomponent)
+          edit(
+              "src/java.desktop/share/classes/javax/swing/DefaultListCellRenderer.java",
+              lambda t: must_replace(
+                  must_replace(t, "import javax.swing.plaf.synth.SynthListUI;\n", "", "DLCR import"),
+                  "\n                || !(list.getUI() instanceof SynthListUI)",
+                  "",
+                  "DLCR check",
+              ),
+          )
+          edit(
+              "src/java.desktop/share/classes/javax/swing/plaf/basic/BasicTextUI.java",
+              lambda t: must_replace(
+                  must_replace(t, "import javax.swing.plaf.synth.SynthUI;\n", "", "BasicTextUI import"),
+                  "if (this instanceof SynthUI || (c instanceof JTextArea)) {",
+                  "if (c instanceof JTextArea) {",
+                  "BasicTextUI check",
+              ),
+          )
+
+          def patch_uimanager(t):
+              t = re.sub(r'\s*iLAFs\.add\(new LookAndFeelInfo\(\s*"Nimbus",\s*"javax\.swing\.plaf\.nimbus\.NimbusLookAndFeel"\)\);\n', "\n", t)
+              t = re.sub(r'\s*iLAFs\.add\(new LookAndFeelInfo\(\s*"CDE/Motif",\s*"com\.sun\.java\.swing\.plaf\.motif\.MotifLookAndFeel"\)\);\n', "\n", t)
+              t = re.sub(r'\s*iLAFs\.add\(new LookAndFeelInfo\(\s*"Metal",\s*"javax\.swing\.plaf\.metal\.MetalLookAndFeel"\)\);\n', "\n", t)
+              t = must_sub(
+                  t,
+                  r'        if \("javax\.swing\.plaf\.metal\.MetalLookAndFeel"\.equals\(className\)\) \{\n'
+                  r'            // Avoid reflection for the common case of metal\.\n'
+                  r'            setLookAndFeel\(new javax\.swing\.plaf\.metal\.MetalLookAndFeel\(\)\);\n'
+                  r'        \}\s*else \{',
+                  "        if (false) {\n        } else {",
+                  "UIManager metal fastpath",
+              )
+              t = must_replace(
+                  t,
+                  'return "javax.swing.plaf.metal.MetalLookAndFeel";',
+                  'return "com.sun.java.swing.plaf.windows.WindowsLookAndFeel";',
+                  "UIManager crossplatform fallback",
+              )
+              return t
+
+
+          edit("src/java.desktop/share/classes/javax/swing/UIManager.java", patch_uimanager)
+
+          def patch_win32_ge(t):
+              t = must_replace(t, "import sun.java2d.d3d.D3DGraphicsDevice;\n", "", "Win32GE import")
+              t = must_sub(
+                  t,
+                  r"        Win32GraphicsDevice device = null;\n"
+                  r"        if \(WindowsFlags\.isD3DEnabled\(\)\) \{\n"
+                  r"            device = D3DGraphicsDevice\.createDevice\(screennum\);\n"
+                  r"        \}\n"
+                  r"        if \(device == null\) \{\n"
+                  r"            device = new Win32GraphicsDevice\(screennum\);\n"
+                  r"        \}",
+                  "        Win32GraphicsDevice device = new Win32GraphicsDevice(screennum);",
+                  "Win32GE makeScreenDevice",
+              )
+              t = replace_java_method_body(
+                  t, r"public boolean isFlipStrategyPreferred\(ComponentPeer peer\)\s*\{", "\n        return false;\n    ", "Win32GE flip"
+              )
+              return t
+
+
+          edit("src/java.desktop/windows/classes/sun/awt/Win32GraphicsEnvironment.java", patch_win32_ge)
+
+          def patch_win32_gd(t):
+              for imp in [
+                  "import sun.java2d.opengl.WGLGraphicsConfig;\n",
+                  "import sun.java2d.vulkan.VKEnv;\n",
+                  "import sun.java2d.vulkan.VKGPU;\n",
+                  "import sun.java2d.vulkan.VKGraphicsConfig;\n",
+                  "import sun.java2d.vulkan.Win32VKGraphicsConfig;\n",
+              ]:
+                  t = must_replace(t, imp, "", f"Win32GD {imp.strip()}")
+              t = replace_java_method_body(
+                  t,
+                  r"public GraphicsConfiguration getDefaultConfiguration\(\)\s*\{",
+                  "\n        if (defaultConfig == null) {\n            defaultConfig = Win32GraphicsConfig.getConfig(this, 0);\n        }\n        return defaultConfig;\n    ",
+                  "Win32GD getDefaultConfiguration",
+              )
+              return t
+
+
+          edit("src/java.desktop/windows/classes/sun/awt/Win32GraphicsDevice.java", patch_win32_gd)
+
+          def patch_translucent(t):
+              t = replace_java_method_body(
+                  t,
+                  r"public static TranslucentWindowPainter createInstance\(WWindowPeer peer\)\s*\{",
+                  "\n        return new BIWindowPainter(peer);\n    ",
+                  "Translucent createInstance",
+              )
+              t = must_sub(
+                  t,
+                  r"    private static final class VIOptD3DWindowPainter extends VIOptWindowPainter \{.*\}\n\}$",
+                  "}",
+                  "Translucent drop D3D/WGL painters",
+                  flags=re.DOTALL,
+              )
+              return t
+
+
+          edit("src/java.desktop/windows/classes/sun/awt/windows/TranslucentWindowPainter.java", patch_translucent)
+
+          def patch_wcomp_peer(t):
+              for imp in [
+                  "import sun.java2d.d3d.D3DSurfaceData;\n",
+                  "import sun.java2d.opengl.OGLSurfaceData;\n",
+                  "import sun.java2d.vulkan.Win32VKWindowSurfaceData;\n",
+              ]:
+                  t = must_replace(t, imp, "", f"WComponentPeer {imp.strip()}")
+              t = must_sub(
+                  t,
+                  r"                if \(surfaceData instanceof D3DSurfaceData\.D3DWindowSurfaceData \|\|\n"
+                  r"                        surfaceData instanceof OGLSurfaceData \|\| surfaceData instanceof Win32VKWindowSurfaceData\)",
+                  "                if (false)",
+                  "WComponentPeer layout check",
+              )
+              t = must_sub(
+                  t,
+                  r"                if \(surfaceData instanceof D3DSurfaceData\.D3DWindowSurfaceData d3DWindowSurfaceData\) \{\n"
+                  r"                    d3DWindowSurfaceData\.displayContent\(0, 0, 0, 0\);\n"
+                  r"                \} else if \(surfaceData instanceof BufferedSurfaceDataExt bufferedSurfaceData\) \{",
+                  "                if (surfaceData instanceof BufferedSurfaceDataExt bufferedSurfaceData) {",
+                  "WComponentPeer UPDATE check",
+              )
+              t = must_sub(
+                  t,
+                  r"                if \(surfaceData instanceof Win32VKWindowSurfaceData vksd\) \{\n"
+                  r"                    vksd\.revalidate\(\);\n"
+                  r"                    Rectangle bounds = getBounds\(\);\n"
+                  r"                    handlePaint\(0, 0, bounds\.width, bounds\.height\);\n"
+                  r"                    numBackBuffers = 0;\n"
+                  r"                \} else \{",
+                  "                if (false) {\n                } else {",
+                  "WComponentPeer VK revalidate",
+              )
+              return t
+
+
+          edit("src/java.desktop/windows/classes/sun/awt/windows/WComponentPeer.java", patch_wcomp_peer)
+
+          def patch_wwin_peer(t):
+              t = must_replace(t, "import sun.java2d.vulkan.Win32VKWindowSurfaceData;\n", "", "WWindowPeer VK import")
+              t = must_sub(
+                  t,
+                  r"        if \(surfaceData instanceof Win32VKWindowSurfaceData\) \{.*?\n        \}\n",
+                  "",
+                  "WWindowPeer VK block",
+                  flags=re.DOTALL,
+              )
+              return t
+
+
+          edit("src/java.desktop/windows/classes/sun/awt/windows/WWindowPeer.java", patch_wwin_peer)
+
+          def patch_wtoolkit(t):
+              for imp in [
+                  "import sun.java2d.d3d.D3DRenderQueue;\n",
+                  "import sun.java2d.d3d.D3DScreenUpdateManager;\n",
+                  "import sun.java2d.opengl.OGLRenderQueue;\n",
+                  "import sun.java2d.vulkan.VKEnv;\n",
+                  "import sun.print.PrintJob2D;\n",
+              ]:
+                  t = must_replace(t, imp, "", f"WToolkit {imp.strip()}")
+              t = must_replace(t, "        VKEnv.init(() -> VKEnv.initPlatformWin32());\n", "", "WToolkit VKEnv.init")
+              t = must_sub(
+                  t,
+                  r"            if \(WindowsFlags\.isD3DEnabled\(\)\) \{\n"
+                  r"                D3DRenderQueue\.getInstance\(\)\.flushAndInvokeNow\(\(\) -> \{\n"
+                  r"                    shutdown\(\);\n"
+                  r"                \}\);\n"
+                  r"            \} else \{\n"
+                  r"                shutdown\(\);\n"
+                  r"            \}",
+                  "            shutdown();",
+                  "WToolkit shutdown",
+              )
+              t = must_replace(t, "        OGLRenderQueue.sync();\n", "", "WToolkit OGL sync")
+              t = must_replace(t, "        D3DRenderQueue.sync();\n", "", "WToolkit D3D sync")
+              t = replace_java_method_body(
+                  t,
+                  r"public PrintJob getPrintJob\(Frame frame, String doctitle,\s*JobAttributes jobAttributes,\s*PageAttributes pageAttributes\)\s*\{",
+                  "\n        return null;\n    ",
+                  "WToolkit.getPrintJob",
+              )
+              t = must_replace(t, "return VKEnv.isPresentationEnabled();", "return false;", "WToolkit VK")
+              return t
+
+
+          edit("src/java.desktop/windows/classes/sun/awt/windows/WToolkit.java", patch_wtoolkit)
+
+          def patch_screen_update_mgr(t):
+              t = must_replace(t, "import sun.java2d.d3d.D3DScreenUpdateManager;\n", "", "ScreenUpdateManager import")
+              t = must_sub(
+                  t,
+                  r"            if \(WindowsFlags\.isD3DEnabled\(\)\) \{\n"
+                  r"                theInstance = new D3DScreenUpdateManager\(\);\n"
+                  r"            \} else \{\n"
+                  r"                theInstance = new ScreenUpdateManager\(\);\n"
+                  r"            \}",
+                  "            theInstance = new ScreenUpdateManager();",
+                  "ScreenUpdateManager createInstance",
+              )
+              return t
+
+
+          edit("src/java.desktop/windows/classes/sun/java2d/ScreenUpdateManager.java", patch_screen_update_mgr)
+
+          def patch_windows_flags(t):
+              t = must_replace(t, "import sun.java2d.opengl.WGLGraphicsConfig;\n", "", "WindowsFlags import")
+              t = must_sub(
+                  t,
+                  r"        oglEnabled = getBooleanProp\(\"sun\.java2d\.opengl\", false\);\n"
+                  r"        if \(oglEnabled\) \{.*?\n        \}",
+                  "        oglEnabled = false;",
+                  "WindowsFlags ogl",
+                  flags=re.DOTALL,
+              )
+              t = must_replace(t, '        d3dEnabled = getBooleanProp("sun.java2d.d3d",\n            false);', "        d3dEnabled = false;", "WindowsFlags d3d")
+              t = must_replace(t, '        vulkanEnabled = getBooleanProp("sun.java2d.vulkan", false);', "        vulkanEnabled = false;", "WindowsFlags vulkan")
+              return t
+
+
+          edit("src/java.desktop/windows/classes/sun/java2d/windows/WindowsFlags.java", patch_windows_flags)
+
+          # 4. Part C: Native C++ stripping & MSVCP140.dll elimination
+          def patch_dnd_ds(t):
+              t = must_sub(
+                  t,
+                  r'#pragma push_macro\("bad_alloc"\).*?#pragma pop_macro\("bad_alloc"\)\n//"bad_alloc" is undefined from here\n',
+                  "",
+                  "awt_DnDDS strip STL headers",
+                  flags=re.DOTALL,
+              )
+              t = must_sub(
+                  t,
+                  r"bool operator < \(const FORMATETC &fr, const FORMATETC &fl\) \{\n"
+                  r"    return memcmp\(&fr, &fl, sizeof\(FORMATETC\)\) < 0;\n"
+                  r"\}\n\n"
+                  r"typedef std::map<FORMATETC, STGMEDIUM> CDataMap;\n",
+                  "struct CDataMapNode {\n    FORMATETC fmt;\n    STGMEDIUM med;\n    CDataMapNode *next;\n};\n",
+                  "awt_DnDDS replace CDataMap typedef",
+              )
+              t = must_replace(t, "    static CDataMap st;\n", "    static CDataMapNode *st;\n", "awt_DnDDS st field")
+              t = must_sub(
+                  t,
+                  r"    static void CleanFormatMap\(\).*?    static STGMEDIUM \*FindData\(const FORMATETC &format\).*?    \}\n\};\n\n\nCDataMap PictureDragHelper::st;",
+                  """    static void CleanFormatMap()
+              {
+                  CDataMapNode *n = st;
+                  st = NULL;
+                  while (n != NULL) {
+                      CDataMapNode *next = n->next;
+                      ::ReleaseStgMedium(&n->med);
+                      free(n);
+                      n = next;
+                  }
+              }
+              static void SetData(const FORMATETC &format, const STGMEDIUM &medium)
+              {
+                  for (CDataMapNode *n = st; n != NULL; n = n->next) {
+                      if (memcmp(&n->fmt, &format, sizeof(FORMATETC)) == 0) {
+                          ::ReleaseStgMedium(&n->med);
+                          n->med = medium;
+                          return;
+                      }
+                  }
+                  CDataMapNode *node = (CDataMapNode *)safe_Malloc(sizeof(CDataMapNode));
+                  node->fmt = format;
+                  node->med = medium;
+                  node->next = st;
+                  st = node;
+              }
+              static const FORMATETC *FindFormat(const FORMATETC &format)
+              {
+                  for (CDataMapNode *n = st; n != NULL; n = n->next) {
+                      if (memcmp(&n->fmt, &format, sizeof(FORMATETC)) == 0) {
+                          return &n->fmt;
+                      }
+                  }
+                  for (CDataMapNode *n = st; n != NULL; n = n->next) {
+                      if (n->fmt.cfFormat == format.cfFormat) {
+                          return &n->fmt;
+                      }
+                  }
+                  return NULL;
+              }
+              static STGMEDIUM *FindData(const FORMATETC &format)
+              {
+                  for (CDataMapNode *n = st; n != NULL; n = n->next) {
+                      if (memcmp(&n->fmt, &format, sizeof(FORMATETC)) == 0) {
+                          return &n->med;
+                      }
+                  }
+                  for (CDataMapNode *n = st; n != NULL; n = n->next) {
+                      if (n->fmt.cfFormat == format.cfFormat && (n->fmt.tymed == (n->fmt.tymed & format.tymed))) {
+                          return &n->med;
+                      }
+                  }
+                  return NULL;
+              }
+          };
+
+
+          CDataMapNode *PictureDragHelper::st = NULL;""",
+                  "awt_DnDDS replace PictureDragHelper map methods",
+                  flags=re.DOTALL,
+              )
+              return t
+
+
+          edit("src/java.desktop/windows/native/libawt/windows/awt_DnDDS.cpp", patch_dnd_ds)
+          edit(
+              "src/java.desktop/windows/native/libawt/windows/Devices.cpp",
+              lambda t: must_sub(
+                  must_replace(t, '#include "D3DPipelineManager.h"\n', "", "Devices.cpp include"),
+                  r"\s*D3DPipelineManager::HandleAdaptersChange\([^;]+;\n",
+                  "\n",
+                  "Devices.cpp HandleAdaptersChange",
+              ),
+          )
+          edit(
+              "src/java.desktop/windows/native/libawt/windows/awt_Toolkit.cpp",
+              lambda t: must_replace(
+                  must_replace(t, '#include "D3DPipelineManager.h"\n', "", "awt_Toolkit.cpp include"),
+                  "    D3DInitializer::GetInstance().Clean();\n",
+                  "",
+                  "awt_Toolkit.cpp D3D Clean",
+              ),
+          )
+
+          # 5. Patch OpenJDK Makefiles (build only the 5 MCo runtime JMODs + strip unused libs/files)
+          MCO_MODULES = "java.base java.datatransfer java.desktop java.net.http jdk.crypto.mscapi"
+          edit(
+              "make/Main.gmk",
+              lambda t: must_replace(t, "JMOD_MODULES := $(ALL_MODULES)\n", f"JMOD_MODULES := {MCO_MODULES}\n", "Main.gmk JMOD_MODULES"),
+          )
+          edit(
+              "make/CreateJmods.gmk",
+              lambda t: must_replace(
+                  must_replace(
+                      t,
+                      "      DEPS += $(patsubst %, $(JMODS_DIR)/%.jmod, \\\n"
+                      "          $(filter-out java.base $(ALL_UPGRADEABLE_MODULES), $(call FindAllModules)))\n",
+                      f"      DEPS += $(patsubst %, $(JMODS_DIR)/%.jmod, \\\n"
+                      f"          $(filter-out java.base $(ALL_UPGRADEABLE_MODULES), {MCO_MODULES}))\n",
+                      "CreateJmods.gmk java.base DEPS",
+                  ),
+                  "    JMOD_FLAGS += --exclude '**{_the.*,_*.marker*,*.diz,*.pdb,*.map}'\n",
+                  "    JMOD_FLAGS += --exclude '**{_the.*,_*.marker*,*.diz,*.pdb,*.map,*.iobj,*.ipdb}'\n",
+                  "CreateJmods.gmk exclude iobj/ipdb",
+              ),
+          )
+          edit(
+              "make/CompileToolsJdk.gmk",
+              lambda t: must_sub(
+                  t,
+                  r"\$\(eval \$\(call SetupCopyFiles, COPY_NIMBUS_TEMPLATES,.*?\nTARGETS \+= \$\(COPY_NIMBUS_TEMPLATES\)\n",
+                  "",
+                  "CompileToolsJdk skip COPY_NIMBUS_TEMPLATES",
+                  flags=re.DOTALL,
+              ),
+          )
+          edit(
+              "make/modules/java.base/lib/CoreLibraries.gmk",
+              lambda t: must_replace(
+                  t,
+                  "  ifneq ($(MSVCP_DLL), )\n"
+                  "    LIBJLI_CFLAGS += -DMSVCP_DLL_NAME='\"$(notdir $(MSVCP_DLL))\"'\n"
+                  "  endif\n",
+                  "",
+                  "CoreLibraries.gmk drop MSVCP_DLL_NAME",
+              ),
+          )
+          edit(
+              "make/modules/java.base/Copy.gmk",
+              lambda t: must_replace(
+                  t,
+                  "  TARGETS += $(COPY_MSVCR) $(COPY_VCRUNTIME_1) $(COPY_MSVCP)\n",
+                  "  TARGETS += $(COPY_MSVCR) $(COPY_VCRUNTIME_1)\n",
+                  "java.base Copy.gmk drop MSVCP",
+              ),
+          )
+          edit(
+              "make/modules/java.desktop/Java.gmk",
+              lambda t: must_sub(
+                  must_sub(t, r"DOCLINT \+=[^\n]*\\\n[^\n]*\n", "DOCLINT :=\n", "Java.gmk DOCLINT"),
+                  r"  EXCLUDE_FILES \+= \$\(filter-out \$\(TOPDIR\)/src/java\.desktop/share/classes/sun/java2d/vulkan/VKEnv\.java, \\\n"
+                  r"                                \$\(wildcard \$\(TOPDIR\)/src/java\.desktop/\*/classes/sun/java2d/vulkan/\*\.java\)\)\n",
+                  "",
+                  "Java.gmk vulkan exclude",
+              ),
+          )
+
+          def patch_desktop_gensrc_gmk(t):
+              t = must_replace(t, "include gensrc/GensrcSwing.gmk\n", "", "Gensrc.gmk Nimbus")
+              for line in [
+                  "    $(TOPDIR)/src/java.desktop/share/classes/com/sun/java/swing/plaf/motif/resources \\\n",
+                  "    $(TOPDIR)/src/java.desktop/share/classes/com/sun/swing/internal/plaf/metal/resources \\\n",
+                  "    $(TOPDIR)/src/java.desktop/share/classes/com/sun/swing/internal/plaf/synth/resources \\\n",
+                  "    $(TOPDIR)/src/java.desktop/share/classes/sun/print/resources \\\n",
+                  "  PROP_SRC_DIRS += $(TOPDIR)/src/java.desktop/share/classes/com/sun/java/swing/plaf/gtk/resources\n",
+              ]:
+                  t = must_replace(t, line, "", f"Gensrc prop {line.strip()}")
+              return t
+
+
+          edit("make/modules/java.desktop/Gensrc.gmk", patch_desktop_gensrc_gmk)
+          edit(
+              "make/modules/java.desktop/Copy.gmk",
+              lambda t: must_replace(
+                  must_replace(
+                      must_replace(t, "TARGETS += $(CONF_DST_DIR)/sound.properties\n", "", "Copy sound.properties"),
+                      "TARGETS += $(PSFONTPROPFILE_TARGET_FILES)\n",
+                      "",
+                      "Copy psfont",
+                  ),
+                  "TARGETS += $(FONTFILE_TARGET_FILES)",
+                  "",
+                  "Copy fonts",
+              ),
+          )
+          edit(
+              "make/modules/java.desktop/Lib.gmk",
+              lambda t: must_replace(t, "  TARGETS += $(BUILD_LIBJSOUND)\n", "", "Lib.gmk skip jsound"),
+          )
+
+          def patch_awt_libs_gmk(t):
+              t = must_replace(t, "      $(TOPDIR)/src/$(MODULE)/share/native/common/java2d/opengl \\\n", "", "AwtLibraries drop share opengl")
+              t = must_replace(
+                  t,
+                  "  LIBAWT_EXCLUDE_FILES += D3DShaderGen.c img_colors.c\n",
+                  "  LIBAWT_EXCLUDE_FILES += D3DShaderGen.c img_colors.c awt_PrintJob.cpp awt_PrintControl.cpp awt_PrintDialog.cpp WPrinterJob.cpp\n"
+                  "  LIBAWT_WIN_EXCLUDES := java2d/d3d java2d/opengl\n",
+                  "AwtLibraries win excludes",
+              )
+              t = must_replace(t, "    EXCLUDES := $(VULKAN_EXCLUDES), \\\n", "    EXCLUDES := $(VULKAN_EXCLUDES) $(LIBAWT_WIN_EXCLUDES), \\\n", "AwtLibraries EXCLUDES")
+              t = must_replace(t, "    OPTIMIZATION := HIGHEST, \\\n", "    OPTIMIZATION := SIZE, \\\n", "AwtLibraries SIZE")
+              t = must_replace(t, " -delayload:winspool.drv", "", "AwtLibraries delayload winspool")
+              t = must_replace(t, " winspool.lib", "", "AwtLibraries winspool.lib")
+              t = must_replace(t, "TARGETS += $(BUILD_LIBJAWT)\n", "", "AwtLibraries skip jawt")
+              t = must_replace(t, "  TARGETS += $(COPY_JAWT_LIB)\n", "", "AwtLibraries skip jawt.lib")
+              return t
+
+
+          edit("make/modules/java.desktop/lib/AwtLibraries.gmk", patch_awt_libs_gmk)
+
+          def patch_client_libs_gmk(t):
+              for drop in [
+                  "TARGETS += $(BUILD_LIBMLIB_IMAGE)\n",
+                  "TARGETS += $(BUILD_LIBLCMS)\n",
+                  "TARGETS += $(BUILD_LIBJAVAJPEG)\n",
+                  "  TARGETS += $(BUILD_LIBSPLASHSCREEN)\n",
+              ]:
+                  t = must_replace(t, drop, "", f"ClientLibraries skip {drop.strip()}")
+              t = must_sub(t, r"(NAME := freetype, \\\n\s*)OPTIMIZATION := HIGHEST,", r"\1OPTIMIZATION := SIZE,", "ClientLibraries freetype SIZE")
+              t = must_sub(t, r"(NAME := fontmanager, \\\n.*?)OPTIMIZATION := HIGHEST,", r"\1OPTIMIZATION := SIZE,", "ClientLibraries fontmanager SIZE", flags=re.DOTALL)
+              return t
+
+
+          edit("make/modules/java.desktop/lib/ClientLibraries.gmk", patch_client_libs_gmk)
+
+          # Backport JDK-8389384: missing NOT_JVMTI_RETURN_(false) breaks -jvmti linking on MSVC
+          edit(
+              "src/hotspot/share/prims/jvmtiExport.hpp",
+              lambda t: must_replace(
+                  t,
+                  "static bool has_frame_pop_for_top_frame(JavaThread *current);",
+                  "static bool has_frame_pop_for_top_frame(JavaThread *current) NOT_JVMTI_RETURN_(false);",
+                  "JDK-8389384",
+              ),
+          )
+          print("All MCo runtime stripping patches applied cleanly.")
+          PY
+
+      - name: Configure and build stripped JMODs
         shell: C:\cygwin64\bin\bash.exe --login -o igncr {0}
         env:
           CHERE_INVOKING: "1"
@@ -61,19 +889,16 @@ jobs:
         run: |
           set -euo pipefail
           BOOT_JDK="$(cygpath -u "$JAVA_HOME")"
-          echo "Boot JDK: $BOOT_JDK"
+          echo "Boot/Build JDK: $BOOT_JDK"
 
-          # Extract trailing build tag (e.g. b635.102 from jbr-release-25.0.5.1b635.102)
+          # Extract trailing build tag (e.g. b635.117 from jbr-release-25.0.5.1b635.117)
           VER_OPT="$(echo "$JBR_REF" | sed -n 's/.*\(b[0-9].*\)/\1/p')"
           VER_OPT="${VER_OPT:-mco}"
           echo "Version opt: $VER_OPT"
 
-          # Backport JDK-8389384: missing NOT_JVMTI_RETURN_(false) breaks -jvmti linking on MSVC
-          sed -i 's/static bool has_frame_pop_for_top_frame(JavaThread \*current);/static bool has_frame_pop_for_top_frame(JavaThread *current) NOT_JVMTI_RETURN_(false);/' \
-            src/hotspot/share/prims/jvmtiExport.hpp
-
           bash ./configure \
             --with-boot-jdk="$BOOT_JDK" \
+            --with-build-jdk="$BOOT_JDK" \
             --with-version-pre="" \
             --with-version-opt="$VER_OPT" \
             --with-jvm-variants=server \
@@ -82,31 +907,168 @@ jobs:
             --disable-jaws-client \
             --with-extra-cflags="-Gy -Gw" \
             --with-extra-cxxflags="-Gy -Gw" \
+            --with-extra-ldflags="-opt:icf,8" \
             --with-debug-level=release \
             --with-native-debug-symbols=none \
             --disable-warnings-as-errors
 
-          make images
+          make jmods
 
-      - name: Smoke test and report sizes
+      - name: Smoke test jlink runtime and report sizes
         shell: pwsh
         run: |
-          $jdk = "build\windows-x86_64-server-release\images\jdk"
-          & "$jdk\bin\java.exe" -version
-          & "$jdk\bin\java.exe" -XX:+UseCompactObjectHeaders -XX:+UseSerialGC -XX:TieredStopAtLevel=1 -version
-          Get-Content "$jdk\release"
-          Get-Item "$jdk\bin\server\jvm.dll" | Select-Object Name, @{N='SizeMB';E={[math]::Round($_.Length/1MB, 2)}}
+          $ErrorActionPreference = "Stop"
+          $jmods = "build\windows-x86_64-server-release\images\jmods"
+          $jre = "build\test-jre"
+          Remove-Item $jre -Recurse -Force -ErrorAction SilentlyContinue
 
-      - name: Clean unused files from JDK image
+          $excludeFiles = @(
+            "glob:**/lib/fonts/**",
+            "glob:**/lib/jvm.lib",
+            "glob:**/lib/jawt.lib",
+            "glob:**/lib/jrt-fs.jar",
+            "glob:**/lib/classlist",
+            "glob:**/lib/fontconfig.properties.src",
+            "glob:**/lib/psfont*",
+            "glob:**/lib/ucrtbase.dll",
+            "glob:**/lib/api-ms-win-*.dll",
+            "glob:**/lib/mlib_image.dll",
+            "glob:**/lib/splashscreen.dll",
+            "glob:**/lib/jsound.dll",
+            "glob:**/lib/jawt.dll",
+            "glob:**/lib/javajpeg.dll",
+            "glob:**/lib/lcms.dll",
+            "glob:**/lib/prefs.dll",
+            "glob:**/lib/syslookup.dll",
+            "glob:**/lib/security/public_suffix_list.dat",
+            "glob:**/conf/sound.properties",
+            "glob:**/conf/jaxp.properties",
+            "glob:**/conf/jaxp-strict.properties.template",
+            "glob:**/lib/server/*.iobj",
+            "glob:**/lib/server/*.ipdb",
+            "glob:**/bin/keytool.exe"
+          ) -join ","
+
+          $excludeResources = @(
+            "glob:/java.desktop/**/doc-files/**",
+            "glob:/java.desktop/sun/java2d/cmm/profiles/PYCC.pf",
+            "glob:/java.base/java/lang/uniName.dat"
+          ) -join ","
+
+          & "$env:JAVA_HOME\bin\jlink.exe" `
+            --module-path $jmods `
+            --strip-debug `
+            --no-header-files `
+            --no-man-pages `
+            --dedup-legal-notices=error-if-not-same-content `
+            "--exclude-files=$excludeFiles" `
+            "--exclude-resources=$excludeResources" `
+            --add-modules java.base,java.desktop,java.net.http,jdk.crypto.mscapi `
+            --output $jre
+          if ($LASTEXITCODE -ne 0) { throw "jlink failed with exit code $LASTEXITCODE" }
+
+          # Verify zero MSVCP140.dll / WINSPOOL.drv presence or imports across all DLLs
+          if (Test-Path "$jre\bin\msvcp140.dll") { throw "msvcp140.dll should not be bundled!" }
+          $dlls = Get-ChildItem "$jre\bin" -Recurse -Filter *.dll
+          foreach ($dll in $dlls) {
+            $imports = & "C:\cygwin64\bin\objdump.exe" -p $dll.FullName | Select-String "DLL Name:"
+            if ($imports -match "MSVCP140|WINSPOOL") {
+              throw "Forbidden DLL import in $($dll.Name): $($imports -match 'MSVCP140|WINSPOOL')"
+            }
+          }
+          Write-Host "Verified zero MSVCP140/WINSPOOL imports across $($dlls.Count) DLLs."
+
+          # Compile and run functional smoke test on linked runtime with exact MCo RAM flags
+          $smokeSrc = @'
+          import java.awt.*;
+          import java.net.URI;
+          import java.net.http.*;
+          import java.security.KeyStore;
+          import javax.swing.*;
+
+          public class SmokeTest {
+              public static void main(String[] args) throws Exception {
+                  var mods = ModuleLayer.boot().modules().stream().map(Module::getName).sorted().toList();
+                  System.out.println("BOOT_MODULES=" + mods);
+                  if (mods.contains("java.xml") || mods.contains("java.prefs")) {
+                      throw new AssertionError("Unexpected stripped module present: " + mods);
+                  }
+                  if (!mods.contains("jdk.crypto.mscapi")) {
+                      throw new AssertionError("Missing jdk.crypto.mscapi!");
+                  }
+
+                  KeyStore ks = KeyStore.getInstance("Windows-ROOT");
+                  ks.load(null, null);
+                  System.out.println("WINDOWS_ROOT_CERTS=" + ks.size());
+
+                  String sysLaf = UIManager.getSystemLookAndFeelClassName();
+                  LookAndFeel laf = UIManager.getLookAndFeel();
+                  System.out.println("LAF=" + (laf == null ? "null" : laf.getClass().getName()) + " headless=" + GraphicsEnvironment.isHeadless());
+                  if (laf == null || !sysLaf.equals(laf.getClass().getName())) {
+                      throw new AssertionError("Expected " + sysLaf + ", got " + laf);
+                  }
+                  if (!GraphicsEnvironment.isHeadless()) {
+                      SwingUtilities.invokeAndWait(() -> {
+                          JFrame f = new JFrame("Smoke");
+                          f.add(new JLabel("Hello"));
+                          f.add(new JProgressBar());
+                          f.pack();
+                          f.dispose();
+                      });
+                  }
+
+                  var client = HttpClient.newHttpClient();
+                  var resp = client.send(
+                      HttpRequest.newBuilder(URI.create("https://mts2.mcore.xyz/info.txt")).GET().build(),
+                      HttpResponse.BodyHandlers.ofString()
+                  );
+                  if (resp.statusCode() != 200) {
+                      throw new AssertionError("HTTPS info.txt failed: " + resp.statusCode());
+                  }
+                  System.out.println("HTTPS_INFO_STATUS=" + resp.statusCode());
+                  System.out.println("SMOKE_TEST_OK");
+              }
+          }
+          '@
+          New-Item -ItemType Directory -Force build\smoke | Out-Null
+          Set-Content -Path build\smoke\SmokeTest.java -Value $smokeSrc -Encoding UTF8
+          & "$env:JAVA_HOME\bin\javac.exe" -d build\smoke build\smoke\SmokeTest.java
+          if ($LASTEXITCODE -ne 0) { throw "javac SmokeTest failed" }
+
+          & "$jre\bin\java.exe" `
+            -XX:+UseCompactObjectHeaders -XX:+UseSerialGC `
+            -XX:TieredStopAtLevel=1 -XX:CICompilerCount=1 `
+            -XX:InitialCodeCacheSize=160k -XX:CodeCacheExpansionSize=32k -XX:ReservedCodeCacheSize=16m `
+            -Dswing.defaultlaf=com.sun.java.swing.plaf.windows.WindowsLookAndFeel `
+            -cp build\smoke SmokeTest
+          if ($LASTEXITCODE -ne 0) { throw "SmokeTest failed with exit code $LASTEXITCODE" }
+
+          # Report sizes
+          Get-Content "$jre\release"
+          @(
+            "$jre\bin\server\jvm.dll",
+            "$jre\bin\awt.dll",
+            "$jre\bin\fontmanager.dll",
+            "$jre\bin\freetype.dll",
+            "$jre\lib\modules"
+          ) | ForEach-Object { Get-Item $_ } | Select-Object Name, @{N='SizeMB';E={[math]::Round($_.Length/1MB, 2)}} | Format-Table -AutoSize
+          $totalBytes = (Get-ChildItem $jre -Recurse -File | Measure-Object -Property Length -Sum).Sum
+          $jmodBytes = (Get-ChildItem $jmods -Filter *.jmod | Measure-Object -Property Length -Sum).Sum
+          Write-Host ("Total linked test-jre (excl. java.exe strip): {0:N2} MB | 5 JMODs total: {1:N2} MB" -f ($totalBytes/1MB), ($jmodBytes/1MB))
+
+      - name: Stage runtime JMODs for artifact upload
         shell: pwsh
         run: |
-          Remove-Item "build\windows-x86_64-server-release\images\jdk\demo" -Recurse -Force -ErrorAction SilentlyContinue
-          Get-ChildItem "build\windows-x86_64-server-release\images\jdk\bin" -Recurse -Include *.iobj,*.ipdb | Remove-Item -Force -ErrorAction SilentlyContinue
+          $stage = "build\mco-jmods"
+          Remove-Item $stage -Recurse -Force -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force "$stage\jmods" | Out-Null
+          Copy-Item "build\windows-x86_64-server-release\images\jmods\*.jmod" "$stage\jmods\"
+          Get-ChildItem "$stage\jmods" | Select-Object Name, @{N='SizeMB';E={[math]::Round($_.Length/1MB, 2)}} | Format-Table -AutoSize
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: jbr-mco-${{ inputs.ref }}-win-x64
-          path: build/windows-x86_64-server-release/images/jdk
+          path: build/mco-jmods
           compression-level: 9
           retention-days: 30
